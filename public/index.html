@@ -235,7 +235,7 @@
     <footer class="bottom-bar glass-card footer-centered">
       <div class="footer-content">
         <div class="app-version-badge" id="app-version-badge" title="Версия приложения">
-          <span id="app-version-text">v2.5.0</span>
+          <span id="app-version-text">v2.5.1</span>
         </div>
         <div id="app-update-group" class="app-update-group hidden">
           <a id="app-update-badge" class="app-update-badge" href="https://github.com/sergey1900/XKeenSwitcher/releases" target="_blank" rel="noopener noreferrer" title="Нажмите, чтобы открыть страницу релиза на GitHub">
@@ -969,10 +969,14 @@
                   <input type="radio" name="builder-voip" value="proxy" class="pill-proxy" onchange="updatePillStyles(this)">
                   🛡️ В туннель
                 </label>
+                <label class="routing-pill-label">
+                  <input type="radio" name="builder-voip" value="block" class="pill-block" onchange="updatePillStyles(this)">
+                  🛑 Блокировать
+                </label>
               </div>
             </div>
             <div class="routing-card-hint">
-              STUN и голосовые медиа-порты (UDP 3478, 3479, 5349, 19302-19309). «Напрямую» обеспечивает минимальный пинг и четкий звук в Telegram, WhatsApp и играх.
+              STUN и голосовые медиа-порты (UDP 3478, 3479, 5349, 19302-19309). «Напрямую» — минимальный пинг для звонков, «В туннель» — скрывает реальный IP в WebRTC, «Блокировать» — полностью отключает STUN (при этом для режимов «В туннель» и «Блокировать» порты автоматически добавляются в перехват XKeen).
             </div>
           </div>
 

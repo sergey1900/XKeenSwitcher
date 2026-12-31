@@ -4931,11 +4931,6 @@ function generateBuilderJson(cfg) {
   } else if (cfg.bittorrent === 'proxy') {
     rules.push({ type: 'field', inboundTag: inbounds, outboundTag: proxyTag, protocol: ['bittorrent'] });
   }
-  if (cfg.voip === 'direct') {
-    rules.push({ type: 'field', inboundTag: inbounds, outboundTag: 'direct', network: 'udp', port: '3478,3479,5349,19302-19309' });
-  } else if (cfg.voip === 'proxy') {
-    rules.push({ type: 'field', inboundTag: inbounds, outboundTag: proxyTag, network: 'udp', port: '3478,3479,5349,19302-19309' });
-  }
   const cleanDirectDomains = extractCleanTargets(cfg.customDirectDomains);
   if (cleanDirectDomains.length > 0) {
     rules.push({ type: 'field', inboundTag: inbounds, outboundTag: 'direct', domain: cleanDirectDomains });
@@ -5039,6 +5034,13 @@ function generateBuilderJson(cfg) {
         ip: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', 'fc00::/7', 'fe80::/10']
       });
     }
+  }
+  if (cfg.voip === 'direct') {
+    rules.push({ type: 'field', inboundTag: inbounds, outboundTag: 'direct', network: 'udp', port: '3478,3479,5349,19302-19309' });
+  } else if (cfg.voip === 'proxy') {
+    rules.push({ type: 'field', inboundTag: inbounds, outboundTag: proxyTag, network: 'udp', port: '3478,3479,5349,19302-19309' });
+  } else if (cfg.voip === 'block') {
+    rules.push({ type: 'field', inboundTag: inbounds, outboundTag: 'block', network: 'udp', port: '3478,3479,5349,19302-19309' });
   }
   if (cfg.geositeExtraProxy) {
     if (useGeosite) {

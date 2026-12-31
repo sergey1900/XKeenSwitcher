@@ -195,12 +195,127 @@ const SYSTEM_ROUTING_EXCEPT_RU = {
 };
 
 // Extract real proxy outbound tag from connection
+// Order proxy outbounds so the primary active proxy (e.g., t1main / burstObservatory target) comes first,
+// skipping non-proxy protocols (freedom, blackhole, dns, loopback) and dummy ping bridges (pingbr).
+function getOrderedProxyOutbounds(parsed) {
+  if (!parsed) return [];
+  const rawList = Array.isArray(parsed.outbounds) ? parsed.outbounds : [parsed];
+  const nonProxyProtocols = new Set(['freedom', 'blackhole', 'dns', 'loopback']);
+
+  const proxyOutbounds = rawList.filter(ob => {
+    if (!ob || typeof ob !== 'object') return false;
+    if (ob.tag === 'direct' || ob.tag === 'block' || ob.tag === 'dns-out') return false;
+    if (ob.protocol && nonProxyProtocols.has(String(ob.protocol).toLowerCase())) return false;
+    return true;
+  });
+
+  if (proxyOutbounds.length <= 1) return proxyOutbounds;
+
+  const preferredTags = [];
+  if (parsed.burstObservatory && Array.isArray(parsed.burstObservatory.subjectSelector)) {
+    for (const t of parsed.burstObservatory.subjectSelector) {
+      if (t && !preferredTags.includes(t)) preferredTags.push(t);
+    }
+  }
+
+  return [...proxyOutbounds].sort((a, b) => {
+    const aIsPingBr = a.tag === 'pingbr' ? 1 : 0;
+    const bIsPingBr = b.tag === 'pingbr' ? 1 : 0;
+    if (aIsPingBr !== bIsPingBr) return aIsPingBr - bIsPingBr;
+
+    const aIdx = preferredTags.indexOf(a.tag);
+    const bIdx = preferredTags.indexOf(b.tag);
+    if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
+    if (aIdx !== -1) return -1;
+    if (bIdx !== -1) return 1;
+    return 0;
+  });
+}
+
+// Strip conflicting top-level sections (inbounds, routing, dns, log) from full Xray JSON subscriptions
+// before writing to 04_outbounds.json so 03_inbounds.json and 05_routing.json are not overridden.
+// Also normalize legacy vnext/servers outbound settings to flat settings when running on Xray >= 26.12.
+let cachedXrayFlatSettings = undefined;
+function usesFlatXrayOutboundSettings() {
+  if (cachedXrayFlatSettings !== undefined) return cachedXrayFlatSettings;
+  try {
+    const xrayBin = findXrayPath();
+    if (!xrayBin) {
+      cachedXrayFlatSettings = false;
+      return false;
+    }
+    const out = execSync(`"${xrayBin}" version 2>/dev/null`, { timeout: 2000 }).toString();
+    const m = out.match(/Xray\s+(\d+)\.(\d+)\.(\d+)/i);
+    if (m) {
+      const major = parseInt(m[1], 10);
+      const minor = parseInt(m[2], 10);
+      cachedXrayFlatSettings = major > 26 || (major === 26 && minor >= 12);
+      return cachedXrayFlatSettings;
+    }
+  } catch (e) {}
+  cachedXrayFlatSettings = false;
+  return false;
+}
+
+function normalizeOutboundForXrayVersion(ob, useFlat) {
+  if (!useFlat || !ob || typeof ob !== 'object' || !ob.settings || typeof ob.settings !== 'object') {
+    return ob;
+  }
+  const proto = String(ob.protocol || '').toLowerCase();
+  if ((proto === 'vless' || proto === 'vmess') && Array.isArray(ob.settings.vnext) && ob.settings.vnext.length > 0) {
+    const vn = ob.settings.vnext[0];
+    if (vn && typeof vn === 'object') {
+      const user = Array.isArray(vn.users) && vn.users[0] && typeof vn.users[0] === 'object' ? vn.users[0] : {};
+      const rest = Object.assign({}, ob.settings);
+      delete rest.vnext;
+      return Object.assign({}, ob, {
+        settings: Object.assign(rest, { address: vn.address, port: vn.port }, user)
+      });
+    }
+  }
+  if ((proto === 'trojan' || proto === 'shadowsocks') && Array.isArray(ob.settings.servers) && ob.settings.servers.length > 0) {
+    const srv = ob.settings.servers[0];
+    if (srv && typeof srv === 'object') {
+      const rest = Object.assign({}, ob.settings);
+      delete rest.servers;
+      return Object.assign({}, ob, {
+        settings: Object.assign(rest, srv)
+      });
+    }
+  }
+  return ob;
+}
+
+function sanitizeOutboundForXrayFile(outboundContent) {
+  if (!outboundContent || typeof outboundContent !== 'string') return outboundContent;
+  try {
+    const parsed = parseJsonWithComments(outboundContent);
+    const useFlat = usesFlatXrayOutboundSettings();
+    if (parsed && Array.isArray(parsed.outbounds)) {
+      const needsStrip = Boolean(parsed.inbounds || parsed.routing || parsed.dns || parsed.log || parsed.burstObservatory || parsed.observatory);
+      if (needsStrip || useFlat) {
+        const orderedProxies = getOrderedProxyOutbounds(parsed);
+        const nonProxies = parsed.outbounds.filter(ob => ob && !orderedProxies.includes(ob));
+        const outbounds = [...orderedProxies, ...nonProxies].map(ob => normalizeOutboundForXrayVersion(ob, useFlat));
+        return JSON.stringify({ outbounds }, null, 2);
+      }
+    } else if (parsed && useFlat) {
+      return JSON.stringify(normalizeOutboundForXrayVersion(parsed, useFlat), null, 2);
+    }
+  } catch (e) {}
+  return outboundContent;
+}
+
 function extractProxyTag(conn) {
   if (!conn) return 'vless-reality';
   if (conn.outboundContent) {
     try {
       const clean = stripJsonComments(conn.outboundContent);
       const parsed = JSON.parse(clean);
+      const ordered = getOrderedProxyOutbounds(parsed);
+      for (const ob of ordered) {
+        if (ob && ob.tag) return ob.tag;
+      }
       const list = Array.isArray(parsed.outbounds) ? parsed.outbounds : [parsed];
       for (const ob of list) {
         if (!ob || ob.tag === 'direct' || ob.tag === 'block') continue;
@@ -348,27 +463,7 @@ function compileXrayRouting(cfg, proxyTag = 'vless-reality') {
     });
   }
 
-  // 6. VoIP / Calls (WebRTC / STUN)
-  const voipPorts = '3478,3479,5349,19302-19309';
-  if (cfg.voip === 'direct') {
-    rules.push({
-      type: 'field',
-      inboundTag: inbounds,
-      outboundTag: 'direct',
-      network: 'udp',
-      port: voipPorts
-    });
-  } else if (cfg.voip === 'proxy') {
-    rules.push({
-      type: 'field',
-      inboundTag: inbounds,
-      outboundTag: proxyTag,
-      network: 'udp',
-      port: voipPorts
-    });
-  }
-
-  // 7. Custom Direct domains & IPs (with comment support)
+  // 6. Custom Direct domains & IPs (with comment support)
   const cleanDirectDomains = extractCleanTargets(cfg.customDirectDomains);
   if (cleanDirectDomains.length > 0) {
     rules.push({
@@ -388,7 +483,7 @@ function compileXrayRouting(cfg, proxyTag = 'vless-reality') {
     });
   }
 
-  // 8. Custom Proxy domains & IPs (PRIORITY over Bypass RU!)
+  // 7. Custom Proxy domains & IPs (PRIORITY over Bypass RU!)
   const cleanProxyDomains = extractCleanTargets(cfg.customProxyDomains);
   if (cleanProxyDomains.length > 0) {
     rules.push({
@@ -408,7 +503,7 @@ function compileXrayRouting(cfg, proxyTag = 'vless-reality') {
     });
   }
 
-  // 9. Bypass RU (Domains & IPs)
+  // 8. Bypass RU (Domains & IPs)
   if (cfg.bypassRu) {
     const ruDomains = [
       'regexp:^([\\w\\-\\.]+\\.)ru$',
@@ -493,6 +588,34 @@ function compileXrayRouting(cfg, proxyTag = 'vless-reality') {
         ip: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.0/8', 'fc00::/7', 'fe80::/10']
       });
     }
+  }
+
+  // 9. VoIP / Calls (WebRTC / STUN) — evaluated after Custom Direct/Proxy and Bypass RU
+  const voipPorts = '3478,3479,5349,19302-19309';
+  if (cfg.voip === 'direct') {
+    rules.push({
+      type: 'field',
+      inboundTag: inbounds,
+      outboundTag: 'direct',
+      network: 'udp',
+      port: voipPorts
+    });
+  } else if (cfg.voip === 'proxy') {
+    rules.push({
+      type: 'field',
+      inboundTag: inbounds,
+      outboundTag: proxyTag,
+      network: 'udp',
+      port: voipPorts
+    });
+  } else if (cfg.voip === 'block') {
+    rules.push({
+      type: 'field',
+      inboundTag: inbounds,
+      outboundTag: 'block',
+      network: 'udp',
+      port: voipPorts
+    });
   }
 
   // 10. Extra GeoSite Proxy services (Google, Telegram, Meta, Twitter, Discord, OpenAI)
@@ -584,7 +707,9 @@ function formatMihomoIpRule(rawIp, target) {
     return `  - GEOIP,lan,${target},no-resolve`;
   }
   if (ip.startsWith('geoip:') || ip.startsWith('ext:')) {
-    const country = ip.split(':').pop();
+    const country = ip.split(':').pop().trim();
+    // zkeenip/GeoIP.dat only supports 2-letter country codes (not v2fly categories like telegram/google)
+    if (!/^[a-z]{2}$/i.test(country)) return null;
     return `  - GEOIP,${country},${target}`;
   }
   const cidr = ip.includes('/') ? ip : `${ip}/32`;
@@ -646,20 +771,7 @@ function compileMihomoRules(cfg) {
     lines.push('  - DST-PORT,6881-6889,PROXY');
   }
 
-  // 7. VoIP / Calls (WebRTC, STUN)
-  if (cfg.voip === 'direct') {
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT');
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3479)),DIRECT');
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,5349)),DIRECT');
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,19302-19309)),DIRECT');
-  } else if (cfg.voip === 'proxy') {
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3478)),PROXY');
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3479)),PROXY');
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,5349)),PROXY');
-    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,19302-19309)),PROXY');
-  }
-
-  // 8. Custom Direct (with comment support)
+  // 7. Custom Direct (with comment support)
   const cleanDirectDomains = extractCleanTargets(cfg.customDirectDomains);
   for (const d of cleanDirectDomains) {
     const r = formatMihomoDomainRule(d, 'DIRECT');
@@ -671,7 +783,7 @@ function compileMihomoRules(cfg) {
     if (r) lines.push(r);
   }
 
-  // 9. Bypass RU
+  // 8. Bypass RU
   if (cfg.bypassRu) {
     lines.push('  - GEOSITE,category-gov-ru,DIRECT');
     lines.push('  - GEOSITE,yandex,DIRECT');
@@ -680,7 +792,7 @@ function compileMihomoRules(cfg) {
     lines.push('  - GEOIP,ru,DIRECT');
   }
 
-  // 10. Custom Proxy (with comment support)
+  // 9. Custom Proxy (with comment support)
   const cleanProxyDomains = extractCleanTargets(cfg.customProxyDomains);
   for (const d of cleanProxyDomains) {
     const r = formatMihomoDomainRule(d, 'PROXY');
@@ -690,6 +802,24 @@ function compileMihomoRules(cfg) {
   for (const ip of cleanProxyIps) {
     const r = formatMihomoIpRule(ip, 'PROXY');
     if (r) lines.push(r);
+  }
+
+  // 10. VoIP / Calls (WebRTC, STUN) — evaluated after Custom Direct, Bypass RU and Custom Proxy
+  if (cfg.voip === 'direct') {
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3479)),DIRECT');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,5349)),DIRECT');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,19302-19309)),DIRECT');
+  } else if (cfg.voip === 'proxy') {
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3478)),PROXY');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3479)),PROXY');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,5349)),PROXY');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,19302-19309)),PROXY');
+  } else if (cfg.voip === 'block') {
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,3479)),REJECT');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT');
+    lines.push('  - AND,((NETWORK,UDP),(DST-PORT,19302-19309)),REJECT');
   }
 
   // 11. Extra GeoSite Proxy services
@@ -772,7 +902,11 @@ function parseRawXrayToMihomoRules(rawJson) {
           } else if (ip === 'geoip:ru' || ip.includes(':ru')) {
             lines.push(`  - GEOIP,ru,${mihomoTarget}`);
           } else if (ip.startsWith('geoip:')) {
-            lines.push(`  - GEOIP,${ip.replace('geoip:', '')},${mihomoTarget}`);
+            const geoCode = ip.replace('geoip:', '').trim();
+            // zkeenip/GeoIP.dat only supports 2-letter country codes (not v2fly categories like telegram/google)
+            if (/^[a-z]{2}$/i.test(geoCode)) {
+              lines.push(`  - GEOIP,${geoCode},${mihomoTarget}`);
+            }
           } else if (/^\d+\.\d+\.\d+\.\d+/.test(ip)) {
             const cidr = ip.includes('/') ? ip : `${ip}/32`;
             lines.push(`  - IP-CIDR,${cidr},${mihomoTarget},no-resolve`);
@@ -3268,10 +3402,15 @@ async function measureProxyHealth(outboundContent, options = {}) {
     return { ok: false, error: 'Некорректный синтаксис JSON outbound', skipProxy: true };
   }
 
-  const outbounds = Array.isArray(parsed.outbounds) ? parsed.outbounds : [parsed];
-  if (!outbounds || outbounds.length === 0) {
+  const rawOutbounds = Array.isArray(parsed.outbounds) ? parsed.outbounds : [parsed];
+  if (!rawOutbounds || rawOutbounds.length === 0) {
     return { ok: false, error: 'В конфигурации нет секции outbounds', skipProxy: true };
   }
+  const orderedProxies = getOrderedProxyOutbounds(parsed);
+  const nonProxies = rawOutbounds.filter(ob => ob && !orderedProxies.includes(ob));
+  const useFlat = usesFlatXrayOutboundSettings();
+  const outbounds = (orderedProxies.length > 0 ? [...orderedProxies, ...nonProxies] : rawOutbounds)
+    .map(ob => normalizeOutboundForXrayVersion(ob, useFlat));
 
   return runWithProxyConcurrency(async () => {
     const timeout = options.timeout || 4000;
@@ -4813,6 +4952,27 @@ function saveData(data) {
   }
 }
 
+// Ensure XKeen intercepts STUN/VoIP UDP ports in TPROXY when routing sends VoIP to proxy or block
+async function syncXkeenVoipPorts(routing) {
+  try {
+    const voipMode = routing?.builderConfig?.voip;
+    if (voipMode !== 'proxy' && voipMode !== 'block') return;
+
+    const xkeenCheck = await runShellCommand('command -v xkeen');
+    if (!xkeenCheck || !xkeenCheck.stdout || !xkeenCheck.stdout.trim()) return;
+
+    const probe = await runShellCommand('iptables -t mangle -L PREROUTING -n 2>/dev/null || true');
+    const out = (probe && probe.stdout) || '';
+    if (out.includes('3478') && out.includes('5349') && out.includes('19302:19309')) {
+      return;
+    }
+
+    await runShellCommand('xkeen -ap 3478,3479,5349,19302:19309');
+  } catch (err) {
+    console.warn('[syncXkeenVoipPorts] Failed to sync XKeen VoIP ports:', err.message);
+  }
+}
+
 // Internal: Activate connection files and execute restart command
 async function activateConnectionInternal(connId, data, updateActiveState = true) {
   const conn = data.connections.find(c => c.id === connId);
@@ -4862,7 +5022,7 @@ async function activateConnectionInternal(connId, data, updateActiveState = true
       }
 
       // Also write Xray files as fallback
-      writeTargetFile(outboundPath, conn.outboundContent);
+      writeTargetFile(outboundPath, sanitizeOutboundForXrayFile(conn.outboundContent));
       fileWriteStatus.outbound = true;
       writeTargetFile(routingPath, compileRoutingForXray(routing, conn));
       fileWriteStatus.routing = true;
@@ -4878,7 +5038,7 @@ async function activateConnectionInternal(connId, data, updateActiveState = true
       }
 
       // Standard connection: write Xray files
-      writeTargetFile(outboundPath, conn.outboundContent);
+      writeTargetFile(outboundPath, sanitizeOutboundForXrayFile(conn.outboundContent));
       fileWriteStatus.outbound = true;
       writeTargetFile(routingPath, compileRoutingForXray(routing, conn));
       fileWriteStatus.routing = true;
@@ -4909,6 +5069,8 @@ async function activateConnectionInternal(connId, data, updateActiveState = true
   // If the core was switched, or if the service was not running,
   // we MUST use xkeen -start (canonical XKeen cold-start that reinitializes ipsets and routing).
   // Otherwise, if the same core is already running, use restart.
+  await syncXkeenVoipPorts(routing);
+
   const launchCmd = (coreSwitched || !currentRunning) ? effectiveStartCmd : effectiveRestartCmd;
 
   let resCmd = await runShellCommand(launchCmd);
@@ -6650,6 +6812,7 @@ const server = http.createServer(async (req, res) => {
             writeTargetFile('/opt/etc/mihomo/config.yaml', mYaml);
           } catch (e) {}
         }
+        await syncXkeenVoipPorts(targetRouting);
         if (restartCommand && restartCommand.trim()) {
           const resCmd = await runShellCommand(restartCommand.trim());
           const computedStatus = evaluateServiceStatus(resCmd);
@@ -7418,7 +7581,7 @@ const server = http.createServer(async (req, res) => {
           defaultAction: body.builderConfig.defaultAction === 'direct' ? 'direct' : 'proxy',
           bittorrent: ['direct', 'proxy', 'block'].includes(body.builderConfig.bittorrent) ? body.builderConfig.bittorrent : 'direct',
           quic: ['direct', 'proxy', 'block'].includes(body.builderConfig.quic) ? body.builderConfig.quic : 'block',
-          voip: ['direct', 'proxy'].includes(body.builderConfig.voip) ? body.builderConfig.voip : 'direct',
+          voip: ['direct', 'proxy', 'block'].includes(body.builderConfig.voip) ? body.builderConfig.voip : 'direct',
           bypassRu: Boolean(body.builderConfig.bypassRu),
           bypassPrivate: Boolean(body.builderConfig.bypassPrivate),
           blockAds: Boolean(body.builderConfig.blockAds),
@@ -7568,7 +7731,7 @@ const server = http.createServer(async (req, res) => {
           defaultAction: body.builderConfig.defaultAction === 'direct' ? 'direct' : 'proxy',
           bittorrent: ['direct', 'proxy', 'block'].includes(body.builderConfig.bittorrent) ? body.builderConfig.bittorrent : 'direct',
           quic: ['direct', 'proxy', 'block'].includes(body.builderConfig.quic) ? body.builderConfig.quic : 'block',
-          voip: ['direct', 'proxy'].includes(body.builderConfig.voip) ? body.builderConfig.voip : 'direct',
+          voip: ['direct', 'proxy', 'block'].includes(body.builderConfig.voip) ? body.builderConfig.voip : 'direct',
           bypassRu: Boolean(body.builderConfig.bypassRu),
           bypassPrivate: Boolean(body.builderConfig.bypassPrivate),
           blockAds: Boolean(body.builderConfig.blockAds),
@@ -7628,6 +7791,7 @@ const server = http.createServer(async (req, res) => {
             writeTargetFile('/opt/etc/mihomo/config.yaml', mYaml);
           } catch (e) {}
         }
+        await syncXkeenVoipPorts(routing);
         if (restartCommand && restartCommand.trim()) {
           const resCmd = await runShellCommand(restartCommand.trim());
           const computedStatus = evaluateServiceStatus(resCmd);
